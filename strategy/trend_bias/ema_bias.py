@@ -148,6 +148,129 @@ def count_ema_crosses(df, start_i, end_i):
 
     return crosses
 
+# ── SIGNIFICANT SWING DETECTION ────────────────────────────────────
+
+MIN_LEG_PIPS  = 35   # minimum pip move to qualify as real leg
+MIN_LEG_BARS  = 5    # minimum bars in the leg
+MIN_LEG_STRONG = 3   # minimum strong bars in the leg
+
+
+def measure_leg(df, from_idx, to_idx, direction):
+    """
+    Measure a price leg between two bar indices.
+
+    Returns dict with:
+        pips     : total pip move of the leg
+        bars     : number of bars in the leg
+        strong   : count of strong bars in the leg
+        is_valid : True if all three thresholds met
+    """
+    if to_idx <= from_idx:
+        return {"pips": 0, "bars": 0, "strong": 0, "is_valid": False}
+
+    bars = to_idx - from_idx
+
+    if direction == "bull":
+        pips = (df["High"].iloc[to_idx] -
+                df["Low"].iloc[from_idx]) / 0.0001
+    else:
+        pips = (df["High"].iloc[from_idx] -
+                df["Low"].iloc[to_idx]) / 0.0001
+
+    strong = sum(
+        is_strong_bull_bar(
+            df["Open"].iloc[j], df["High"].iloc[j],
+            df["Low"].iloc[j],  df["Close"].iloc[j]
+        ) if direction == "bull" else
+        is_strong_bear_bar(
+            df["Open"].iloc[j], df["High"].iloc[j],
+            df["Low"].iloc[j],  df["Close"].iloc[j]
+        )
+        for j in range(from_idx, to_idx + 1)
+    )
+
+    is_valid = (pips  >= MIN_LEG_PIPS and
+                bars  >= MIN_LEG_BARS and
+                strong >= MIN_LEG_STRONG)
+
+    return {"pips": pips, "bars": bars,
+            "strong": strong, "is_valid": is_valid}
+
+
+def find_significant_swings(df):
+    """
+    Find significant swing highs and lows on the 4H chart.
+
+    A swing is significant if the leg FROM it meets:
+    - Distance ≥ 35 pips
+    - Duration ≥ 5 bars
+    - Pressure ≥ 3 strong bars
+
+    Returns two Series:
+        sig_highs : True at bars that are significant swing highs
+        sig_lows  : True at bars that are significant swing lows
+    """
+    n = len(df)
+    sig_highs = pd.Series(False, index=df.index)
+    sig_lows  = pd.Series(False, index=df.index)
+
+    # Find local swing highs and lows (5 bars each side)
+    lookback = 5
+    for i in range(lookback, n - lookback):
+        high_i = df["High"].iloc[i]
+        low_i  = df["Low"].iloc[i]
+
+        # Local swing high — highest in surrounding 5 bars
+        window_highs = df["High"].iloc[i - lookback: i + lookback + 1]
+        if high_i == window_highs.max():
+            # Measure the leg FROM this swing high downward
+            # Find the next local low after this point
+            next_low_idx = None
+            next_low_val = high_i
+            for j in range(i + 1, min(i + 60, n)):
+                if df["Low"].iloc[j] < next_low_val:
+                    next_low_val = df["Low"].iloc[j]
+                    next_low_idx = j
+
+            if next_low_idx is not None:
+                leg = measure_leg(df, i, next_low_idx, "bear")
+                if leg["is_valid"]:
+                    sig_highs.iloc[i] = True
+
+        # Local swing low — lowest in surrounding 5 bars
+        window_lows = df["Low"].iloc[i - lookback: i + lookback + 1]
+        if low_i == window_lows.min():
+            # Measure the leg FROM this swing low upward
+            next_high_idx = None
+            next_high_val = low_i
+            for j in range(i + 1, min(i + 60, n)):
+                if df["High"].iloc[j] > next_high_val:
+                    next_high_val = df["High"].iloc[j]
+                    next_high_idx = j
+
+            if next_high_idx is not None:
+                leg = measure_leg(df, i, next_high_idx, "bull")
+                if leg["is_valid"]:
+                    sig_lows.iloc[i] = True
+
+    return sig_highs, sig_lows
+
+
+def get_last_significant_swing(sig_mask, prices, i, lookback=100):
+    """
+    Get the most recent significant swing level before bar i.
+
+    Returns the price level or None if not found.
+    """
+    start = max(0, i - lookback)
+    window = sig_mask.iloc[start:i]
+
+    if not window.any():
+        return None
+
+    last_idx = window[window].index[-1]
+    pos      = prices.index.get_loc(last_idx)
+    return prices.iloc[pos]
 
 # ── MAIN BIAS CALCULATOR ───────────────────────────────────────────
 
@@ -167,6 +290,12 @@ def calculate_4h_bias(df_4h):
     # ── Indicators ────────────────────────────────────────────────
     df["EMA50"]     = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
     df["EMA_slope"] = df["EMA50"].diff(SLOPE_LOOKBACK)
+
+    # Precompute significant swings
+    print("  Finding significant swings...")
+    sig_highs, sig_lows = find_significant_swings(df)
+    df["sig_high"] = sig_highs
+    df["sig_low"]  = sig_lows
 
     biases              = ["neutral"] * len(df)
     invalidated_at      = None   # bar index where EMA cross happened
@@ -260,14 +389,34 @@ def calculate_4h_bias(df_4h):
             biases[i] = "bearish"
 
         elif last_confirmed_bias == "bullish" and price_below:
-            biases[i]           = "neutral"
-            in_resumption_check = True
-            resumption_start    = i
+            # Price crossed below EMA
+            # Only invalidate if it ALSO broke a significant swing low
+            last_sig_low = get_last_significant_swing(
+                sig_lows, df["Low"], i
+            )
+            if last_sig_low is not None and df["Low"].iloc[i] < last_sig_low:
+                # Structural break confirmed — start invalidation
+                biases[i]           = "neutral"
+                in_resumption_check = True
+                resumption_start    = i
+            else:
+                # Just a pullback — stay bullish
+                biases[i] = "bullish"
 
         elif last_confirmed_bias == "bearish" and price_above:
-            biases[i]           = "neutral"
-            in_resumption_check = True
-            resumption_start    = i
+            # Price crossed above EMA
+            # Only invalidate if it ALSO broke a significant swing high
+            last_sig_high = get_last_significant_swing(
+                sig_highs, df["High"], i
+            )
+            if last_sig_high is not None and df["High"].iloc[i] > last_sig_high:
+                # Structural break confirmed — start invalidation
+                biases[i]           = "neutral"
+                in_resumption_check = True
+                resumption_start    = i
+            else:
+                # Just a pullback — stay bearish
+                biases[i] = "bearish"
 
         else:
             biases[i] = "neutral"
