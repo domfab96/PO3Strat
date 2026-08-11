@@ -1,0 +1,4 @@
+label,total_trades,winners,losers,win_rate,total_return,ann_return,final_capital,sharpe,max_drawdown,calmar,avg_win,avg_loss,profit_factor,exp_value,name,category,signals
+GBPUSD,46,19,27,41.3,1.16,0.3,10115.91,0.148,-6.79,0.04,146.87,-99.06,1.04,2.52,GBPUSD,Forex,46
+GBPUSD,46,15,31,32.6,-1.44,-0.38,9855.84,-0.162,-6.79,-0.06,195.65,-99.32,0.95,-3.13,GBPUSD,Forex,46
+GBPUSD,46,11,35,23.9,-7.7,-2.07,9229.84,-0.849,-9.04,-0.23,234.14,-95.59,0.77,-16.74,GBPUSD,Forex,46

@@ -275,6 +275,7 @@ def get_last_significant_swing(sig_mask, prices, i, lookback=100):
 # ── MAIN BIAS CALCULATOR ───────────────────────────────────────────
 
 def calculate_4h_bias(df_4h):
+    
     """
     Calculate trend bias for every 4H bar using:
     1. Price vs EMA 50 position
@@ -285,6 +286,7 @@ def calculate_4h_bias(df_4h):
 
     Returns df_4h with 'bias' column added.
     """
+    
     df = df_4h.copy()
 
     # ── Indicators ────────────────────────────────────────────────
@@ -313,6 +315,21 @@ def calculate_4h_bias(df_4h):
 
         if pd.isna(ema) or pd.isna(slope):
             biases[i] = "neutral"
+            continue
+
+        # ── RANGE OVERRIDE CHECK ──────────────────────────────────
+        # Detect ranging by flat EMA + small recent price range
+        ema_flat = abs(slope) < 0.0003
+        recent_high = df["High"].iloc[max(0, i-10): i+1].max()
+        recent_low  = df["Low"].iloc[max(0, i-10): i+1].min()
+        recent_range_pips = (recent_high - recent_low) / 0.0001
+        price_compressed = recent_range_pips < 80
+
+        if ema_flat and price_compressed and last_confirmed_bias != "neutral":
+            biases[i]           = "neutral"
+            last_confirmed_bias = "neutral"
+            in_resumption_check = False
+            in_range_watch      = False
             continue
 
         price_above = close > ema
